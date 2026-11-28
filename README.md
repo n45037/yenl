@@ -51,6 +51,7 @@ go build -o yenl ./cmd
 yenl -i config.yaml                 # print to stdout
 yenl -i config.yaml -o .env         # write to a file
 yenl -i config.yaml -c 4096         # read in 4 KiB chunks
+yenl -i config.yaml -o .env -w      # keep .env up to date while you edit
 ```
 
 | Flag                | Description                               | Default |
@@ -58,9 +59,36 @@ yenl -i config.yaml -c 4096         # read in 4 KiB chunks
 | `-i`, `-input`      | Input YAML file (required)                |         |
 | `-o`, `-output`     | Output file                               | stdout  |
 | `-c`, `-chunk-size` | Read chunk size in bytes, 1 to 1073741824 | 65536   |
+| `-w`, `-watch`      | Convert again whenever the input changes  | off     |
 
 The chunk size only changes how the file is read, the output is the same for
 any value.
+
+## Watch mode
+
+`-w` (or `--watch`) converts the file once, then again every time it changes,
+until you stop it with Ctrl+C:
+
+```sh
+yenl -w -i config.yaml -o .env
+```
+
+- It needs `-i`, and the input and the output can't be the same file. An input
+  that doesn't exist at the start is an error.
+- The file is checked every 500 ms (modification time and size). That needs
+  nothing but the standard library, so builds stay static and the same on every
+  platform.
+- With `-o`, the output goes to a temp file next to it and is renamed into
+  place, so a program reading `.env` never sees a half written file. An
+  existing output keeps its permissions, a new one gets 0644.
+- If the input is invalid (you are halfway through an edit, say), the error is
+  logged to stderr, the previous output stays as it was and watching goes on.
+  The next valid save fixes it.
+- Without `-o`, every conversion is printed to stdout in full. The log lines
+  go to stderr, so stdout stays clean. It is streamed, so a failed conversion
+  can leave a partial block there.
+- If the input is deleted, yenl waits for it to come back and converts again.
+- Ctrl+C (SIGINT) and SIGTERM stop it with exit code 0.
 
 ## How keys are converted
 
@@ -113,6 +141,12 @@ size of the file.
   backticks inside the double quotes are still expanded by the shell, and
   escapes like `\n` stay as two characters. Check what your `.env` loader does
   with quotes before relying on it.
+- Watch mode compares modification time and size. On a file system with coarse
+  timestamps (FAT, some network mounts), two edits of the same size within one
+  timestamp tick can be missed.
+- On Windows, renaming over the output can fail if another program has it open
+  without allowing deletes. The error is logged and the write is tried again on
+  the next change of the input.
 
 ## Development
 
@@ -166,9 +200,11 @@ of the Makefile (`go tool dist list` shows what your Go supports).
 
 ```text
 .
-├── main.go              flags and wiring
+├── cmd/
+│   └── main.go          flags and wiring
 ├── internal/
 │   ├── env/             the converter and its tests
+│   ├── runner/          Run (convert once) and Watch (convert on change)
 │   └── yaml/            chunked file reader and the callback type
 ├── env.yaml             sample input
 ├── Makefile

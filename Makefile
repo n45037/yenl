@@ -72,7 +72,7 @@ endef
 $(foreach p,$(PLATFORMS),$(eval $(call BUILD_PLATFORM,$(p))))
 
 test: ## Run the tests
-	$(GO) test -count=1 ./...
+	$(GO) test -count=1 ./... -v
 
 test-race: ## Run the tests with the race detector (needs a C compiler)
 	CGO_ENABLED=1 $(GO) test -count=1 -race ./...
