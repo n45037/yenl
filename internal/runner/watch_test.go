@@ -189,11 +189,11 @@ func TestWriteAtomic(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, ".env")
 
-	if err := writeAtomic(out, func(w io.Writer) error {
+	if changed, err := writeAtomic(out, func(w io.Writer) error {
 		_, err := io.WriteString(w, "A=\"1\"\n")
 		return err
-	}); err != nil {
-		t.Fatal(err)
+	}); err != nil || !changed {
+		t.Fatalf("changed=%v, err=%v", changed, err)
 	}
 	if got := readFile(t, out); got != "A=\"1\"\n" {
 		t.Fatalf("got %q", got)
@@ -201,7 +201,7 @@ func TestWriteAtomic(t *testing.T) {
 
 	// a failing fill leaves the old file alone and no temp files behind
 	errFill := errors.New("fill failed")
-	err := writeAtomic(out, func(w io.Writer) error {
+	_, err := writeAtomic(out, func(w io.Writer) error {
 		io.WriteString(w, "PARTIAL")
 		return errFill
 	})
@@ -225,7 +225,7 @@ func TestWriteAtomic_Permissions(t *testing.T) {
 	fill := func(w io.Writer) error { _, err := io.WriteString(w, "x"); return err }
 
 	// new file: 0644
-	if err := writeAtomic(out, fill); err != nil {
+	if _, err := writeAtomic(out, fill); err != nil {
 		t.Fatal(err)
 	}
 	if fi, _ := os.Stat(out); fi.Mode().Perm() != 0o644 && !isWindows() {
@@ -236,7 +236,7 @@ func TestWriteAtomic_Permissions(t *testing.T) {
 	if err := os.Chmod(out, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeAtomic(out, fill); err != nil {
+	if _, err := writeAtomic(out, fill); err != nil {
 		t.Fatal(err)
 	}
 	if fi, _ := os.Stat(out); fi.Mode().Perm() != 0o600 && !isWindows() {
@@ -264,7 +264,7 @@ func TestWatch_Validation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := Watch(context.Background(), tt.input, tt.output, tt.chunk, testInterval)
+			err := Watch(context.Background(), Options{Input: tt.input, Output: tt.output, ChunkSize: tt.chunk, Interval: testInterval})
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("got %v, want it to contain %q", err, tt.wantErr)
 			}
@@ -280,7 +280,7 @@ func TestWatch_EndToEnd(t *testing.T) {
 	writeFile(t, in, "a: 1\nl:\n  - x\n  - y\n")
 
 	stop := startWatch(t, func(ctx context.Context) error {
-		return Watch(ctx, in, out, 3, testInterval)
+		return Watch(ctx, Options{Input: in, Output: out, ChunkSize: 3, Interval: testInterval})
 	})
 
 	want := func(s string) func() bool {
@@ -307,12 +307,12 @@ func TestWatch_EndToEnd(t *testing.T) {
 	}
 }
 
-func TestRegenerate_Stdout(t *testing.T) {
+func TestYAMLToEnv_Stdout(t *testing.T) {
 	in := filepath.Join(t.TempDir(), "in.yaml")
 	writeFile(t, in, "a: 1\n")
 
 	var rerr error
-	got := captureStdout(t, func() { rerr = regenerate(in, "", 1024) })
+	got := captureStdout(t, func() { _, rerr = yamlToEnv(in, "", 1024) })
 	if rerr != nil {
 		t.Fatal(rerr)
 	}
@@ -330,12 +330,60 @@ func TestWatch_NonPositiveIntervalUsesDefault(t *testing.T) {
 	// a zero interval would panic in time.NewTicker if it were passed on
 	for _, interval := range []time.Duration{0, -time.Second} {
 		stop := startWatch(t, func(ctx context.Context) error {
-			return Watch(ctx, in, out, 1024, interval)
+			return Watch(ctx, Options{Input: in, Output: out, ChunkSize: 1024, Interval: interval})
 		})
 		waitFor(t, "first output", func() bool { b, _ := os.ReadFile(out); return string(b) == "A=\"1\"\n" })
 		if err := stop(); err != nil {
 			t.Fatalf("interval %v: %v", interval, err)
 		}
 		os.Remove(out)
+	}
+}
+
+func TestWriteAtomic_SkipsAWriteThatChangesNothing(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, ".env")
+	put := func(s string) func(io.Writer) error {
+		return func(w io.Writer) error { _, err := io.WriteString(w, s); return err }
+	}
+
+	if changed, err := writeAtomic(out, put("A=1\n")); err != nil || !changed {
+		t.Fatalf("first write: changed=%v err=%v", changed, err)
+	}
+	setMTime(t, out, 1_700_000_000)
+
+	// same content: not written, so the file (and what watches it) is left alone
+	if changed, err := writeAtomic(out, put("A=1\n")); err != nil || changed {
+		t.Fatalf("same content: changed=%v err=%v", changed, err)
+	}
+	if fi, _ := os.Stat(out); fi.ModTime().Unix() != 1_700_000_000 {
+		t.Fatal("the file was replaced although nothing changed")
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("temp file left behind: %v", entries)
+	}
+
+	// different content, also of the same length
+	if changed, err := writeAtomic(out, put("A=2\n")); err != nil || !changed {
+		t.Fatalf("same length, other content: changed=%v err=%v", changed, err)
+	}
+	if got := readFile(t, out); got != "A=2\n" {
+		t.Fatalf("got %q", got)
+	}
+
+	// files bigger than one comparison block, with the only difference at the end
+	big := strings.Repeat("0123456789abcdef", 8*1024) // 128 KiB
+	for _, tc := range []struct {
+		content string
+		changed bool
+	}{
+		{big, true}, {big, false}, {big[:len(big)-1] + "X", true}, {big[:len(big)-1] + "X", false}, {big, true}, {big + "\n", true},
+	} {
+		if changed, err := writeAtomic(out, put(tc.content)); err != nil || changed != tc.changed {
+			t.Fatalf("big file: changed=%v err=%v, want changed=%v", changed, err, tc.changed)
+		}
+	}
+	if got := readFile(t, out); got != big+"\n" {
+		t.Fatal("big file content is wrong")
 	}
 }
