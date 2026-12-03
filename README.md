@@ -72,6 +72,7 @@ yenl -h                             # show the help
 | `-r`, `-reverse`    | The input is a `.env` file, write YAML    | off     |
 | `-w`, `-watch`      | Keep input and output in step (see below) | off     |
 | `-h`, `-help`       | Show the help and exit                    |         |
+| `-v`, `-version`    | Show current yenl version                 |         |
 
 A flag can start with one or two dashes, so `-w`, `-watch` and `--watch` all
 work, and so do `-h` and `--help`. The help goes to stdout and the exit code is
